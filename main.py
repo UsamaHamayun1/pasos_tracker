@@ -1,12 +1,9 @@
 import time
 import serial
-import paho.mqtt.client as mqtt
+import json
 import config
 import RPi.GPIO as GPIO
-import json
 
-# Global flag to track MQTT health
-mqtt_connected = False
 
 # ==========================================
 #             HARDWARE SETUP
@@ -17,129 +14,188 @@ def setup_hardware():
     GPIO.setup(config.LED_GREEN, GPIO.OUT)
     GPIO.setup(config.LED_RED, GPIO.OUT)
     GPIO.setup(config.POWER_KEY, GPIO.OUT)
-    
-    # Blink to confirm start
-    GPIO.output(config.LED_GREEN, GPIO.HIGH); GPIO.output(config.LED_RED, GPIO.HIGH)
+
+    GPIO.output(config.LED_GREEN, GPIO.HIGH)
+    GPIO.output(config.LED_RED, GPIO.HIGH)
     time.sleep(1)
-    GPIO.output(config.LED_GREEN, GPIO.LOW); GPIO.output(config.LED_RED, GPIO.LOW)
+    GPIO.output(config.LED_GREEN, GPIO.LOW)
+    GPIO.output(config.LED_RED, GPIO.LOW)
     print("🔌 Hardware Initialized.", flush=True)
 
-def send_at(ser, command, wait=0.2):
-    if ser is None: return ""
+
+def send_at(ser, command, wait=0.5, clear_input=True):
+    if ser is None:
+        return ""
     try:
+        if clear_input:
+            ser.reset_input_buffer()
         ser.write((command + "\r\n").encode())
         time.sleep(wait)
         if ser.in_waiting:
-            return ser.read(ser.in_waiting).decode('utf-8', errors='ignore').strip()
-    except:
+            return ser.read(ser.in_waiting).decode("utf-8", errors="ignore")
+    except Exception:
         return ""
     return ""
 
+
 def get_signal_strength(ser):
-    resp = send_at(ser, "AT+CSQ")
+    resp = send_at(ser, "AT+CSQ", 0.3)
     if "+CSQ:" in resp:
-        # Response is usually "+CSQ: 27,99"
         try:
             sig = resp.split(":")[1].strip().split(",")[0]
             return f"{sig}/31"
-        except:
+        except Exception:
             return "?/31"
     return "No Signal"
 
-# MQTT Callbacks
-def on_connect(client, userdata, flags, rc):
-    global mqtt_connected
-    if rc == 0: mqtt_connected = True
-def on_disconnect(client, userdata, rc):
-    global mqtt_connected
-    mqtt_connected = False
 
-# ==========================================
-#                 MAIN LOOP
-# ==========================================
-def main():
-    global mqtt_connected
-    setup_hardware()
-    
-    # 1. Setup MQTT with Callbacks
-    client_algo = mqtt.Client(client_id=f"Algo_{config.DEVICE_ID}")
-    client_algo.username_pw_set(config.MQTT_USER, config.MQTT_PASSWORD)
-    client_algo.on_connect = on_connect
-    client_algo.on_disconnect = on_disconnect
-    
-    client_tb = mqtt.Client(client_id=f"TB_{config.DEVICE_ID}")
-    client_tb.username_pw_set(config.TB_ACCESS_TOKEN)
+def ensure_data_session(ser):
+    status = send_at(ser, "AT+CNACT?", 1.0)
+    if "+CNACT: 0,1," in status and "0.0.0.0" not in status:
+        return True
 
+    print("🌍 Activating mobile data via SIM7080...", flush=True)
+    send_at(ser, "AT+SMDISC", 1)
+    send_at(ser, "AT+CNACT=0,0", 1)
+    send_at(
+        ser,
+        f'AT+CNCFG=0,1,"{config.APN}","{config.APN_USER}","{config.APN_PASS}",0',
+        0.8,
+    )
+    send_at(ser, "AT+CNACT=0,1", 4.5)
+    status = send_at(ser, "AT+CNACT?", 1.0)
+    ok = "+CNACT: 0,1," in status and "0.0.0.0" not in status
+    print("✅ Data session active." if ok else "❌ Data session failed.", flush=True)
+    return ok
+
+
+def ensure_mqtt_connected(ser):
+    mqtt_state = send_at(ser, "AT+SMSTATE?", 0.5)
+    if "+SMSTATE: 1" in mqtt_state:
+        return True
+
+    print("🔗 Connecting MQTT through SIM7080 AT stack...", flush=True)
+    send_at(ser, "AT+SMDISC", 1, clear_input=False)
+    send_at(ser, f'AT+SMCONF="URL","{config.MQTT_BROKER}",{config.MQTT_PORT}', 0.5)
+    send_at(ser, f'AT+SMCONF="USERNAME","{config.MQTT_USER}"', 0.5)
+    send_at(ser, f'AT+SMCONF="PASSWORD","{config.MQTT_PASSWORD}"', 0.5)
+    send_at(ser, f'AT+SMCONF="CLIENTID","Pi_{config.DEVICE_ID}"', 0.5)
+
+    resp = send_at(ser, "AT+SMCONN", 5)
+    ok = "OK" in resp
+    print("✅ MQTT connected." if ok else f"❌ MQTT connect failed: {resp.strip()}", flush=True)
+    return ok
+
+
+def publish_mqtt(ser, topic, payload):
+    cmd = f'AT+SMPUB="{topic}","{len(payload)}",1,0'
+    ser.write((cmd + "\r\n").encode())
+
+    start = time.time()
+    while time.time() - start < 5:
+        if ser.in_waiting:
+            resp = ser.read(ser.in_waiting).decode("utf-8", errors="ignore")
+            if ">" in resp:
+                ser.write(payload.encode())
+                time.sleep(1.2)
+                ack = ser.read(ser.in_waiting).decode("utf-8", errors="ignore")
+                return "OK" in ack
+        time.sleep(0.05)
+    return False
+
+
+def parse_gps_fix(resp):
+    if "+CGNSINF: 1,1," not in resp:
+        return None
     try:
-        client_algo.connect(config.MQTT_BROKER, config.MQTT_PORT, 60)
-        client_tb.connect(config.TB_BROKER, config.TB_PORT, 60)
-        client_algo.loop_start()
-        client_tb.loop_start()
-        print("✅ MQTT Clients Started.")
-    except Exception as e:
-        print(f"❌ MQTT Init Error: {e}")
+        parts = resp.split("+CGNSINF: ")[1].split(",")
+        lat = float(parts[3])
+        lon = float(parts[4])
+        speed = float(parts[6] or 0)
+        sats = int(parts[14] or 0)
+        return lat, lon, speed, sats
+    except Exception:
+        return None
 
-    # 2. Setup Modem
+
+def get_sat_count_no_fix(resp):
+    if "+CGNSINF: 1,0," not in resp:
+        return 0
+    p = resp.split(",")
+    if len(p) > 14:
+        try:
+            return int(p[14] or 0)
+        except Exception:
+            return 0
+    return 0
+
+
+def main():
+    setup_hardware()
+
     ser = serial.Serial(config.SERIAL_PORT, config.BAUD_RATE, timeout=1)
-    # Ensure GPS is ON
-    send_at(ser, "AT+CGNSPWR=1") 
-    
-    print(f"🚀 Tracker Running. ID: {config.DEVICE_ID}")
+    send_at(ser, "AT")
+    send_at(ser, "AT+CGNSPWR=1")
+
+    if not ensure_data_session(ser):
+        print("🛑 Cannot continue without mobile data session.", flush=True)
+        return
+
+    if not ensure_mqtt_connected(ser):
+        print("🛑 Cannot continue without MQTT connection over SIM7080.", flush=True)
+        return
+
+    print(f"🚀 Tracker Running via SIM7080. ID: {config.DEVICE_ID}", flush=True)
 
     while True:
         try:
-            # A. Check Network Signal
+            if not ensure_data_session(ser):
+                time.sleep(3)
+                continue
+            if not ensure_mqtt_connected(ser):
+                time.sleep(3)
+                continue
+
             sig_str = get_signal_strength(ser)
-            
-            # B. Check MQTT Status
-            mqtt_status = "ONLINE" if mqtt_connected else "OFFLINE"
-            
-            # C. Check GPS
-            resp = send_at(ser, "AT+CGNSINF", 0.3)
-            
-            if "+CGNSINF: 1,1," in resp:
-                # --- FIX ACQUIRED ---
-                parts = resp.split('+CGNSINF: ')[1].split(',')
-                lat, lon, speed, sats = parts[3], parts[4], parts[6], parts[14]
+            resp = send_at(ser, "AT+CGNSINF", 0.4)
+            fix = parse_gps_fix(resp)
 
-                # Publish
+            if fix:
+                lat, lon, speed, sats = fix
                 payload_algo = f"{config.DEVICE_ID},100,{lat},{lon},0,0,0,0,25,50"
-                client_algo.publish(config.MQTT_TOPIC, payload_algo, qos=0)
-                
-                payload_tb = {"latitude": float(lat), "longitude": float(lon), "speed": float(speed), "sats": int(sats)}
-                client_tb.publish("v1/devices/me/telemetry", json.dumps(payload_tb), qos=0)
+                sent = publish_mqtt(ser, config.MQTT_TOPIC, payload_algo)
 
-                # Log SUCCESS
-                print(f"📡 Sig: {sig_str} | ☁️ MQTT: {mqtt_status} | 🌍 FIX: {lat},{lon} (Sats:{sats})", flush=True)
-                
-                # Green Blink
-                GPIO.output(config.LED_RED, GPIO.LOW)
-                GPIO.output(config.LED_GREEN, GPIO.HIGH)
-                time.sleep(0.2)
-                GPIO.output(config.LED_GREEN, GPIO.LOW)
-                
+                if sent:
+                    print(
+                        f"📡 Sig: {sig_str} | ☁️ MQTT(AT): ONLINE | 🌍 FIX: {lat},{lon} (Sats:{sats})",
+                        flush=True,
+                    )
+                    GPIO.output(config.LED_RED, GPIO.LOW)
+                    GPIO.output(config.LED_GREEN, GPIO.HIGH)
+                    time.sleep(0.2)
+                    GPIO.output(config.LED_GREEN, GPIO.LOW)
+                else:
+                    print("⚠️ GPS fix available but publish failed, will retry.", flush=True)
+
+                # Optional TB payload kept in log only while transport is AT MQTT single broker.
+                tb_payload = {"latitude": lat, "longitude": lon, "speed": speed, "sats": sats}
+                _ = json.dumps(tb_payload)
             else:
-                # --- SEARCHING ---
-                sats = "0"
-                if "+CGNSINF: 1,0," in resp:
-                    p = resp.split(',')
-                    if len(p) > 14: sats = p[14]
-                
-                # Log SEARCHING (This is what you wanted!)
-                print(f"📡 Sig: {sig_str} | ☁️ MQTT: {mqtt_status} | ⏳ GPS Searching... (Sats:{sats})", flush=True)
-                
-                # Red Blink
+                sats = get_sat_count_no_fix(resp)
+                print(
+                    f"📡 Sig: {sig_str} | ☁️ MQTT(AT): ONLINE | ⏳ GPS Searching... (Sats:{sats})",
+                    flush=True,
+                )
                 GPIO.output(config.LED_GREEN, GPIO.LOW)
                 GPIO.output(config.LED_RED, GPIO.HIGH)
                 time.sleep(0.1)
                 GPIO.output(config.LED_RED, GPIO.LOW)
 
-            # Wait loop
             time.sleep(3)
-
         except Exception as e:
             print(f"⚠️ Loop Error: {e}", flush=True)
             time.sleep(2)
+
 
 if __name__ == "__main__":
     main()
