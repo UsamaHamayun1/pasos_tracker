@@ -1,174 +1,142 @@
+# Pasos Tracker (Raspberry Pi Zero + SIM7080 over UART)
 
+This repository contains a Python tracker that reads GPS data from a SIM7080 module and publishes telemetry using SIM7080 AT commands (mobile data + MQTT handled by the modem itself).
 
-### **1. Git Push Commands**
+## 1) Hardware target
 
-Run these inside your `pasos_tracker` folder to save your Master Script to GitHub:
+- Raspberry Pi Zero / Zero W
+- SIM7080 NB-IoT/LTE-M HAT connected through UART pins
+- Optional status LEDs on GPIO
 
-```bash
-git add main.py
-git commit -m "Final Master Script: Real-time dual-cloud + Status LEDs + Verbose Logging"
-git push
+## 2) UART wiring (Pi header, BCM numbering)
 
-```
+> **Important:** UART is 3.3V TTL only. Do **not** connect RS232 levels directly.
 
----
+- Pi Pin 8 (GPIO14 / TXD)  -> SIM7080 RX
+- Pi Pin 10 (GPIO15 / RXD) -> SIM7080 TX
+- Pi GND                  -> SIM7080 GND
+- Pi 5V/3V3 (per HAT spec) -> SIM7080 power input
 
-### **2. The `README.md` File**
+If your HAT has a `PWRKEY` pin, keep it connected to `GPIO4` (default in `config.py`).
 
-Create this file so anyone (including future you) knows exactly how to set up the tracker.
+## 3) Enable UART on Raspberry Pi OS
 
-**File Name:** `README.md`
-
-```markdown
-# ✝️ Pasos Tracker - Semana Santa (Real-Time)
-
-This project is a high-frequency GPS tracker designed for Semana Santa processions. It uses a **Raspberry Pi + SIM7080G** to send location data every 3 seconds to **CostAlgo** and **ThingsBoard**.
-
-## 🚀 Features
-* **Real-Time Tracking:** ~3-second updates.
-* **Dual-Cloud:** Sends data to CostAlgo (CSV) and ThingsBoard (JSON) simultaneously.
-* **Resilient:** Auto-restarts on crash or reboot.
-* **Visual Status:** * 🔴 **Red Blink:** Searching for GPS / No Fix.
-    * 🟢 **Green Blink:** GPS Fixed & Data Sent.
-* **Live Monitoring:** Reports Signal Strength (RSSI) and Satellite count in logs.
-
----
-
-## ⚙️ Configuration
-All settings are stored in `config.py`.
-
-### **How to Change Device ID**
-1. Open the configuration file:
-   ```bash
-   nano config.py
-
-```
-
-2. Change the line:
-```python
-DEVICE_ID = "1000"  # Change this number for each Paso (e.g., 1001, 1002)
-
-```
-
-
-3. Save and Exit (`Ctrl+O`, `Enter`, `Ctrl+X`).
-4. Restart the service:
-```bash
-sudo systemctl restart pasos_tracker
-
-```
-
-
-
----
-
-## 🔋 Power Management (Critical)
-
-The Raspberry Pi WiFi chip can shut down if voltage drops during a GSM transmission. **You must disable Power Save.**
-
-### **Check Status**
+Run:
 
 ```bash
-iw dev wlan0 get power_save
-
+sudo raspi-config
 ```
 
-### **Turn OFF Power Save (Manual)**
+Then:
+
+- `Interface Options` -> `Serial Port`
+- `Login shell over serial?` -> **No**
+- `Enable serial hardware?` -> **Yes**
+
+Also verify `/boot/firmware/config.txt` (or `/boot/config.txt` depending on OS) contains:
+
+```ini
+enable_uart=1
+core_freq=250
+```
+
+Reboot:
 
 ```bash
-sudo iw dev wlan0 set power_save off
-
+sudo reboot
 ```
 
-### **Make it Permanent (Boot)**
-
-Add the line `/sbin/iw dev wlan0 set power_save off` to `/etc/rc.local` before `exit 0`.
-
----
-
-## 🛠️ Service Installation (Auto-Start)
-
-To make the tracker start automatically when the battery is plugged in:
-
-### **1. Create Service File**
+## 4) Install project dependencies
 
 ```bash
-sudo nano /etc/systemd/system/pasos_tracker.service
-
+cd /workspace/pasos_tracker
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
-**Paste this content:**
+## 5) Configure tracker
+
+Edit `config.py`:
+
+- `DEVICE_ID`
+- `SERIAL_PORT` (default: `/dev/serial0`)
+- APN and MQTT credentials
+- GPIO pins if your wiring is different
+
+Useful check after boot:
+
+```bash
+ls -l /dev/serial0
+```
+
+## 6) Quick modem sanity checks (UART)
+
+Stop any process using the port, then:
+
+```bash
+python3 - <<'PY'
+import serial, time
+ser = serial.Serial('/dev/serial0', 115200, timeout=1)
+for cmd in ['AT', 'ATI', 'AT+CPIN?', 'AT+CSQ', 'AT+CGNSPWR=1', 'AT+CGNSINF']:
+    ser.write((cmd+'\r\n').encode())
+    time.sleep(0.8)
+    print('\n>>>', cmd)
+    print(ser.read(ser.in_waiting or 1).decode(errors='ignore'))
+ser.close()
+PY
+```
+
+Expected minimum result: `AT` -> `OK`
+
+## 7) Run tracker
+
+```bash
+python3 main.py
+```
+
+## 8) Optional systemd service
+
+Create `/etc/systemd/system/pasos_tracker.service`:
 
 ```ini
 [Unit]
 Description=Pasos Tracker Service
-After=network.target multi-user.target
+After=network.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=/home/semanasanta/pasos_tracker
-ExecStart=/usr/bin/python3 -u /home/semanasanta/pasos_tracker/main.py
+User=pi
+WorkingDirectory=/workspace/pasos_tracker
+ExecStart=/usr/bin/python3 -u /workspace/pasos_tracker/main.py
 Restart=always
 RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
-
 ```
 
-### **2. Enable & Start**
+Enable/start:
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable pasos_tracker.service
-sudo systemctl start pasos_tracker.service
-
+sudo systemctl enable pasos_tracker
+sudo systemctl start pasos_tracker
+sudo systemctl status pasos_tracker
 ```
 
----
-
-## 📡 Monitoring & Debugging
-
-### **View Live Logs**
-
-See what the tracker is doing in real-time (Signal, GPS, MQTT):
+Logs:
 
 ```bash
 journalctl -u pasos_tracker -f
-
 ```
 
-*Example Output:*
+## 9) Notes specific to SIM7080 NB-IoT/LTE-M
 
-> `📡 Sig: 27/31 | ☁️ MQTT: ONLINE | ⏳ GPS Searching... (Sats:0)`
-
-### **LED Codes**
-
-| LED | Pattern | Meaning |
-| --- | --- | --- |
-| 🔴 **RED** | Short Blink (3s) | System Running, Searching for Satellites |
-| 🟢 **GREEN** | Short Blink (3s) | **Success!** GPS Fixed & Data Sent |
-| 🔴 **RED** | Fast Double Blink | Error / Retrying |
+- Ensure your SIM and APN are provisioned for **NB-IoT/LTE-M data**.
+- In poor coverage areas, attach can take time; keep antenna connected.
+- If MQTT works intermittently, verify APN and radio mode with operator.
 
 ---
 
-## 🔌 Wiring (GPIO BCM)
-
-* **Green LED:** Pin 12 (Phys 32)
-* **Red LED:** Pin 26 (Phys 37)
-* **Power Key:** Pin 4
-
-```
-
----
-
-### **3. Commit the README**
-Once you have created the file, push it to GitHub too:
-
-```bash
-git add README.md
-git commit -m "Added comprehensive documentation and setup guide"
-git push
-
-```
+If you want, next step I can add an automated `modem_doctor.py` script to check UART, SIM, signal, network attach, and GPS in one command.
