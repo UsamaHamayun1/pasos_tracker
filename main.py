@@ -1,145 +1,213 @@
 import time
 import serial
-import paho.mqtt.client as mqtt
-import config
+import random
 import RPi.GPIO as GPIO
-import json
+import config
 
-# Global flag to track MQTT health
-mqtt_connected = False
+# --- GPIO SETUP FOR LEDS ---
+GPIO.setwarnings(False)
+GPIO.setmode(GPIO.BCM)
+GPIO.setup(config.LED_GREEN, GPIO.OUT)
+GPIO.setup(config.LED_RED, GPIO.OUT)
 
-# ==========================================
-#             HARDWARE SETUP
-# ==========================================
-def setup_hardware():
-    GPIO.setmode(GPIO.BCM)
-    GPIO.setwarnings(False)
-    GPIO.setup(config.LED_GREEN, GPIO.OUT)
-    GPIO.setup(config.LED_RED, GPIO.OUT)
-    GPIO.setup(config.POWER_KEY, GPIO.OUT)
-    
-    # Blink to confirm start
-    GPIO.output(config.LED_GREEN, GPIO.HIGH); GPIO.output(config.LED_RED, GPIO.HIGH)
-    time.sleep(1)
-    GPIO.output(config.LED_GREEN, GPIO.LOW); GPIO.output(config.LED_RED, GPIO.LOW)
-    print("🔌 Hardware Initialized.", flush=True)
+# Start with LEDs off
+GPIO.output(config.LED_GREEN, GPIO.LOW)
+GPIO.output(config.LED_RED, GPIO.LOW)
 
-def send_at(ser, command, wait=0.2):
-    if ser is None: return ""
+def send_at(ser, command, wait=1.0):
+    """Sends an AT command and returns the response."""
     try:
+        ser.reset_input_buffer()
         ser.write((command + "\r\n").encode())
         time.sleep(wait)
         if ser.in_waiting:
             return ser.read(ser.in_waiting).decode('utf-8', errors='ignore').strip()
-    except:
-        return ""
+    except Exception as e:
+        print(f"Serial Error: {e}")
     return ""
 
-def get_signal_strength(ser):
-    resp = send_at(ser, "AT+CSQ")
+def blink_led(pin, blink_time=0.2):
+    """Flashes an LED on and off quickly."""
+    GPIO.output(pin, GPIO.HIGH)
+    time.sleep(blink_time)
+    GPIO.output(pin, GPIO.LOW)
+
+def get_network_signal(ser):
+    """Checks Cellular Signal Quality (CSQ)."""
+    resp = send_at(ser, "AT+CSQ", 1)
     if "+CSQ:" in resp:
-        # Response is usually "+CSQ: 27,99"
         try:
-            sig = resp.split(":")[1].strip().split(",")[0]
-            return f"{sig}/31"
+            csq = int(resp.split("+CSQ:")[1].split(",")[0].strip())
+            if csq == 99:
+                return "Unknown/No Signal"
+            dbm = -113 + (csq * 2)
+            return f"{csq}/31 ({dbm} dBm)"
         except:
-            return "?/31"
-    return "No Signal"
+            pass
+    return "Unknown"
 
-# MQTT Callbacks
-def on_connect(client, userdata, flags, rc):
-    global mqtt_connected
-    if rc == 0: mqtt_connected = True
-def on_disconnect(client, userdata, rc):
-    global mqtt_connected
-    mqtt_connected = False
-
-# ==========================================
-#                 MAIN LOOP
-# ==========================================
-def main():
-    global mqtt_connected
-    setup_hardware()
+def get_gps(ser):
+    """Checks GPS status. Returns (lat, lon, status, sats)."""
+    resp = send_at(ser, "AT+CGNSINF", 1)
+    lat, lon, status, sats = 0.0, 0.0, "Searching...", "0"
     
-    # 1. Setup MQTT with Callbacks
-    client_algo = mqtt.Client(client_id=f"Algo_{config.DEVICE_ID}")
-    client_algo.username_pw_set(config.MQTT_USER, config.MQTT_PASSWORD)
-    client_algo.on_connect = on_connect
-    client_algo.on_disconnect = on_disconnect
-    
-    client_tb = mqtt.Client(client_id=f"TB_{config.DEVICE_ID}")
-    client_tb.username_pw_set(config.TB_ACCESS_TOKEN)
-
     try:
-        client_algo.connect(config.MQTT_BROKER, config.MQTT_PORT, 60)
-        client_tb.connect(config.TB_BROKER, config.TB_PORT, 60)
-        client_algo.loop_start()
-        client_tb.loop_start()
-        print("✅ MQTT Clients Started.")
-    except Exception as e:
-        print(f"❌ MQTT Init Error: {e}")
-
-    # 2. Setup Modem
-    ser = serial.Serial(config.SERIAL_PORT, config.BAUD_RATE, timeout=1)
-    # Ensure GPS is ON
-    send_at(ser, "AT+CGNSPWR=1") 
+        if "+CGNSINF:" in resp:
+            data = resp.split("+CGNSINF:")[1].strip().split(",")
+            
+            # Extract Satellite Count (usually at index 14 or 15 on SIM7080)
+            if len(data) >= 15 and data[14] != "":
+                sats = data[14]
+            elif len(data) >= 16 and data[15] != "":
+                sats = data[15]
+            
+            # Extract Coordinates
+            if len(data) >= 5 and data[3] != "" and data[4] != "":
+                lat = round(float(data[3]), 6)
+                lon = round(float(data[4]), 6)
+                status = "Locked"
+    except Exception:
+        pass
     
-    print(f"🚀 Tracker Running. ID: {config.DEVICE_ID}")
+    return lat, lon, status, sats
 
+def get_battery(ser):
+    """Gets real battery percentage from the modem."""
+    resp = send_at(ser, "AT+CBC", 1)
+    # Expected format: +CBC: 0,95,4100 (Status, %, Voltage in mV)
+    try:
+        if "+CBC:" in resp:
+            data = resp.split("+CBC:")[1].strip().split(",")
+            if len(data) >= 2:
+                return int(data[1])
+    except Exception:
+        pass
+    return 100 # Fallback if error
+
+def get_temperature(ser):
+    """Gets real internal modem temperature."""
+    resp = send_at(ser, "AT+CPMUTEMP", 1)
+    # Expected format: +CPMUTEMP: 32
+    try:
+        if "+CPMUTEMP:" in resp:
+            temp = float(resp.split("+CPMUTEMP:")[1].strip())
+            return round(temp, 2)
+    except Exception:
+        pass
+    return 25.0 # Fallback if error
+
+def main():
+    print("=== STARTING TRACKER (COSTALGO + LEDS + SENSORS) ===")
+    
+    GPIO.output(config.LED_RED, GPIO.HIGH)
+    
+    try:
+        ser = serial.Serial(config.SERIAL_PORT, config.BAUD_RATE, timeout=1)
+    except Exception as e:
+        print(f"❌ Failed to open port: {e}")
+        return
+
+    print("\n1️⃣ Initializing Network & GPS...")
+    send_at(ser, "AT+SMDISC", 1)
+    send_at(ser, "AT+CNACT=0,0", 2)
+    
+    print("   Toggling Cellular Radio (Airplane Mode)...")
+    send_at(ser, "AT+CFUN=0", 3)
+    send_at(ser, "AT+CFUN=1", 5) 
+    
+    # Turn ON GPS
+    send_at(ser, "AT+CGNSPWR=1", 1)
+    
+    print("   Requesting IP Address from Vodafone...")
+    send_at(ser, f'AT+CNCFG=0,1,"{config.APN}","","",0', 1)
+    send_at(ser, "AT+CNACT=0,1", 3)
+    
+    ip_ready = False
+    for i in range(10):
+        resp = send_at(ser, "AT+CNACT?", 1)
+        if "+CNACT: 0,1" in resp or "+CNACT: 1,1" in resp or "10." in resp:
+            print(f"   ✅ Network Active: {resp}")
+            ip_ready = True
+            break
+        print("   ⏳ Waiting for network...")
+        time.sleep(2)
+        
+    if not ip_ready:
+        print("❌ Failed to get IP from Vodafone. Restarting script...")
+        return
+    
+    print("\n2️⃣ Configuring MQTT (Costalgo)...")
+    dynamic_cid = f"{config.DEVICE_ID}_{int(time.time() % 1000)}"
+    send_at(ser, f'AT+SMCONF="URL","{config.MQTT_BROKER}",{config.MQTT_PORT}', 1)
+    send_at(ser, f'AT+SMCONF="CLIENTID","{dynamic_cid}"', 1)
+    send_at(ser, f'AT+SMCONF="USERNAME","{config.MQTT_USER}"', 1)
+    send_at(ser, f'AT+SMCONF="PASSWORD","{config.MQTT_PASSWORD}"', 1)
+    send_at(ser, 'AT+SMCONF="CLEANSS",1', 1)
+
+    print("\n3️⃣ Connecting to Broker...")
+    ser.reset_input_buffer()
+    ser.write(b"AT+SMCONN\r\n")
+    conn_resp = ""
+    for _ in range(15):
+        time.sleep(1)
+        if ser.in_waiting:
+            conn_resp += ser.read(ser.in_waiting).decode('utf-8', errors='ignore')
+        if "OK" in conn_resp or "ERROR" in conn_resp:
+            break
+
+    if "OK" not in conn_resp:
+        print(f"❌ Failed to connect to Costalgo. Modem Response: {repr(conn_resp)}")
+        return
+
+    print("✅ Connected to Costalgo! Entering tracking loop...\n")
+    GPIO.output(config.LED_RED, GPIO.LOW)
+
+    # === MAIN TRACKING LOOP ===
+    loop_count = 1
     while True:
-        try:
-            # A. Check Network Signal
-            sig_str = get_signal_strength(ser)
-            
-            # B. Check MQTT Status
-            mqtt_status = "ONLINE" if mqtt_connected else "OFFLINE"
-            
-            # C. Check GPS
-            resp = send_at(ser, "AT+CGNSINF", 0.3)
-            
-            if "+CGNSINF: 1,1," in resp:
-                # --- FIX ACQUIRED ---
-                parts = resp.split('+CGNSINF: ')[1].split(',')
-                lat, lon, speed, sats = parts[3], parts[4], parts[6], parts[14]
+        print(f"--- Transmission #{loop_count} ---")
+        
+        # 1. Check Signal & Sensors
+        signal = get_network_signal(ser)
+        real_bat = get_battery(ser)
+        real_temp = get_temperature(ser)
+        fake_humid = random.randint(45, 55) # No humidity sensor on HAT
+        
+        print(f"   📶 Signal: {signal} | 🔋 Bat: {real_bat}% | 🌡️ Temp: {real_temp}°C")
+        
+        # 2. Check GPS Status
+        lat, lon, status, sats = get_gps(ser)
+        if lat == 0.0 and lon == 0.0:
+            print(f"   📡 GPS Status: {status} (Satellites in view: {sats})")
+            blink_led(config.LED_RED, 0.2)
+        else:
+            print(f"   🌍 GPS LOCK AQUIRED! (Satellites: {sats}) -> Lat: {lat}, Lon: {lon}")
 
-                # Publish
-                payload_algo = f"{config.DEVICE_ID},100,{lat},{lon},0,0,0,0,25,50"
-                client_algo.publish(config.MQTT_TOPIC, payload_algo, qos=0)
-                
-                payload_tb = {"latitude": float(lat), "longitude": float(lon), "speed": float(speed), "sats": int(sats)}
-                client_tb.publish("v1/devices/me/telemetry", json.dumps(payload_tb), qos=0)
-
-                # Log SUCCESS
-                print(f"📡 Sig: {sig_str} | ☁️ MQTT: {mqtt_status} | 🌍 FIX: {lat},{lon} (Sats:{sats})", flush=True)
-                
-                # Green Blink
-                GPIO.output(config.LED_RED, GPIO.LOW)
-                GPIO.output(config.LED_GREEN, GPIO.HIGH)
-                time.sleep(0.2)
-                GPIO.output(config.LED_GREEN, GPIO.LOW)
-                
-            else:
-                # --- SEARCHING ---
-                sats = "0"
-                if "+CGNSINF: 1,0," in resp:
-                    p = resp.split(',')
-                    if len(p) > 14: sats = p[14]
-                
-                # Log SEARCHING (This is what you wanted!)
-                print(f"📡 Sig: {sig_str} | ☁️ MQTT: {mqtt_status} | ⏳ GPS Searching... (Sats:{sats})", flush=True)
-                
-                # Red Blink
-                GPIO.output(config.LED_GREEN, GPIO.LOW)
-                GPIO.output(config.LED_RED, GPIO.HIGH)
-                time.sleep(0.1)
-                GPIO.output(config.LED_RED, GPIO.LOW)
-
-            # Wait loop
-            time.sleep(3)
-
-        except Exception as e:
-            print(f"⚠️ Loop Error: {e}", flush=True)
-            time.sleep(2)
+        # 3. Build Payload
+        payload = f"{config.DEVICE_ID},{real_bat},{lat},{lon},0.000,0.00,0.00,0.00,{real_temp},{fake_humid}"
+        
+        # 4. Publish to Costalgo
+        print(f"   📤 Sending: {payload}")
+        ser.write((f'AT+SMPUB="{config.MQTT_TOPIC}",{len(payload)},0,0\r\n').encode())
+        time.sleep(1)
+        ser.write(payload.encode())
+        time.sleep(2)
+        
+        blink_led(config.LED_GREEN, 0.5)
+        
+        print("   ⏳ Waiting 10 seconds...\n")
+        time.sleep(10)
+        loop_count += 1
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n⏹ Script stopped by user. Cleaning up and turning off GPS...")
+        # Cleanly shut down the GPS to save battery when the script ends!
+        try:
+            ser = serial.Serial(config.SERIAL_PORT, config.BAUD_RATE, timeout=1)
+            send_at(ser, "AT+CGNSPWR=0", 1) 
+        except:
+            pass
+        GPIO.cleanup()
