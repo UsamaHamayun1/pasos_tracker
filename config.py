@@ -1,7 +1,7 @@
 # ==========================================
 #             HARDWARE SETTINGS
 # ==========================================
-DEVICE_ID = "1001"
+DEVICE_ID = "1000"
 SERIAL_PORT = "/dev/ttyS0"  # Waveshare HAT on RPi
 BAUD_RATE = 115200
 
